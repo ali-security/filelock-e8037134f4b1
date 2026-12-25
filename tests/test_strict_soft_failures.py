@@ -28,6 +28,7 @@ from tests.capability_marks import (
     NEEDS_FOREIGN_STICKY_TMP,
     NEEDS_SYMLINK,
     NEEDS_UNLINK_OPEN_FILE,
+    NEEDS_USER_NAMESPACES,
 )
 
 # These cases inject a failure into a directory-fd cleanup step or the reaper race, both of which only run where the
@@ -1453,6 +1454,38 @@ def test_strict_soft_refuses_coordination_directory_of_another_account(  # pragm
     assert list(coordination.iterdir()) == []
 
 
+@NEEDS_FOREIGN_STICKY_TMP
+@NEEDS_USER_NAMESPACES  # pragma: darwin no cover
+@pytest.mark.usefixtures("uid_shared_with_unmapped_accounts")
+def test_strict_soft_refuses_coordination_directory_with_an_unmapped_owner(  # pragma: needs foreign-sticky-tmp
+    lock_path_in_shared_tmp: Path,
+) -> None:
+    (coordination := Path(f"{lock_path_in_shared_tmp}.filelock")).mkdir()
+
+    with pytest.raises(SoftFileLockProtocolError, match="not to this process's account"):
+        StrictSoftFileLock(lock_path_in_shared_tmp, timeout=0).acquire()
+    assert list(coordination.iterdir()) == []
+
+
+@NEEDS_FOREIGN_STICKY_TMP
+@NEEDS_USER_NAMESPACES  # pragma: darwin no cover
+@pytest.mark.parametrize(
+    "error",
+    [pytest.param(OSError("proc unavailable"), id="unreadable"), pytest.param(ValueError("invalid"), id="invalid")],
+)
+def test_strict_soft_refuses_ownership_when_overflow_uid_is_unknown(  # pragma: needs foreign-sticky-tmp
+    lock_path_in_shared_tmp: Path, mocker: MockerFixture, error: OSError | ValueError
+) -> None:
+    (coordination := Path(f"{lock_path_in_shared_tmp}.filelock")).mkdir()
+    mocker.patch("filelock._util._linux_owner_probe", autospec=True, return_value=None)
+    mocker.patch.object(Path, "read_text", autospec=True, side_effect=error)
+    mocker.patch.object(Path, "read_bytes", autospec=True, side_effect=OSError("no UID map"))
+
+    with pytest.raises(SoftFileLockProtocolError, match="not to this process's account"):
+        StrictSoftFileLock(lock_path_in_shared_tmp, timeout=0).acquire()
+    assert list(coordination.iterdir()) == []
+
+
 def test_strict_soft_coordination_directory_replaced_in_a_writable_parent_splits_holders(tmp_path: Path) -> None:
     # The documented directory boundary: a process that can rename entries in a non-sticky parent can move even this
     # account's own protocol directory aside and start a fresh one, which the lock cannot tell from a first use.
@@ -2174,6 +2207,7 @@ def test_strict_soft_coordination_directory_swapped_for_a_junction_leaves_target
 
     with pytest.raises(SoftFileLockProtocolError, match="cannot open"):
         StrictSoftFileLock(lock_path, timeout=0).acquire()
+    assert coordination.samefile(target)
     assert list(target.iterdir()) == []
 
 

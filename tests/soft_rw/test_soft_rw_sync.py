@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, suppress
+from contextlib import closing, nullcontext, suppress
 from errno import EIO
 from functools import partial
 from multiprocessing import Event, Process
@@ -32,6 +32,7 @@ from tests.capability_marks import (
     NEEDS_FORK,
     NEEDS_POSIX_SIGNALS,
     NEEDS_SYMLINK,
+    NEEDS_USER_NAMESPACES,
     SKIP_ON_UNRELIABLE_PROCESS_SYNC,
 )
 from tests.process_helpers import cleanup_processes
@@ -1273,9 +1274,37 @@ def test_protocol_tree_stays_in_place_while_a_record_is_written(  # pragma: win3
     assert (bool(refused), (tmp_path / "aside").exists()) == (True, False)
 
 
+@NEEDS_USER_NAMESPACES  # pragma: win32 no cover  # pragma: darwin no cover
+def test_write_lock_with_mapped_overflow_uid(sticky_dir_with_mapped_owner: Path) -> None:
+    path = sticky_dir_with_mapped_owner / "marker"
+    with (
+        closing(SoftReadWriteLock(path, is_singleton=False)) as lock,
+        lock.write_lock(timeout=1),
+        closing(SoftReadWriteLock(path, is_singleton=False)) as peer,
+        pytest.raises(Timeout),
+    ):
+        peer.acquire_write(timeout=0)
+
+
 @NEEDS_FOREIGN_STICKY_TMP
 @pytest.mark.usefixtures("directories_of_another_account")
 def test_protocol_directory_of_another_account_is_refused(  # pragma: needs foreign-sticky-tmp
+    lock_path_in_shared_tmp: Path,
+) -> None:
+    (root := Path(f"{lock_path_in_shared_tmp}.rw")).mkdir()
+    lock = SoftReadWriteLock(lock_path_in_shared_tmp, is_singleton=False)
+    try:
+        with pytest.raises(RuntimeError, match="not to this process's account"):
+            lock.acquire_write(timeout=0)
+    finally:
+        lock.close()
+    assert list(root.iterdir()) == []
+
+
+@NEEDS_FOREIGN_STICKY_TMP
+@NEEDS_USER_NAMESPACES  # pragma: darwin no cover
+@pytest.mark.usefixtures("uid_shared_with_unmapped_accounts")
+def test_protocol_directory_with_an_unmapped_owner_is_refused(  # pragma: needs foreign-sticky-tmp
     lock_path_in_shared_tmp: Path,
 ) -> None:
     (root := Path(f"{lock_path_in_shared_tmp}.rw")).mkdir()
@@ -1311,6 +1340,14 @@ def test_live_lock_refuses_a_tree_another_account_planted_after_a_recovery(  # p
         lock.close()
 
 
+@pytest.fixture(params=["platform", "names"])
+def directory_access(request: pytest.FixtureRequest, mocker: MockerFixture) -> None:
+    if request.param == "names":
+        mocker.patch.object(storage_mod, "_SUPPORTS_DIR_FD", new=False)
+        mocker.patch.object(storage_mod, "_pin_directories", autospec=True, return_value=nullcontext())
+
+
+@pytest.mark.usefixtures("directory_access")
 def test_protocol_path_as_regular_file_is_refused(lock_file: str, lock: SoftReadWriteLock) -> None:
     Path(f"{lock_file}.rw").write_bytes(b"x")
     with pytest.raises(RuntimeError, match="not a directory or is a symlink"):
