@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__lazy_modules__ = ["filelock._soft_rw._protocol", "filelock._strict", "filelock._util", "pathlib"]
+__lazy_modules__ = ["filelock._soft_rw._protocol", "filelock._strict", "filelock._util", "itertools", "pathlib"]
 
 import os
 import stat
@@ -10,12 +10,14 @@ import sys
 import time
 from contextlib import contextmanager, suppress
 from errno import ELOOP, ENOENT, ENOTDIR, ENXIO, ESTALE
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 from filelock._soft_rw._protocol import (
     _GENERATIONS_DIRECTORY,
     _HOLDERS_DIRECTORY,
+    _MAX_LISTED_NAMES,
     _MAX_RECORD_SIZE,
     TreeReplacedError,
 )
@@ -148,7 +150,7 @@ class OsFiles:
     def listdir(self, path: str) -> list[str]:
         try:
             with self._directory(path) as dir_fd, os.scandir(path if dir_fd is None else dir_fd) as entries:
-                return [entry.name for entry in entries]
+                return [entry.name for entry in islice(entries, _MAX_LISTED_NAMES + 1)]
         except FileNotFoundError:
             return []
 

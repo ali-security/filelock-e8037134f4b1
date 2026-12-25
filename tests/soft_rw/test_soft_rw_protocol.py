@@ -26,6 +26,7 @@ from capabilities import CAPABILITIES
 
 from filelock import SoftFileLockProtocolError
 from filelock._soft_rw._protocol import (
+    _RETAINED_GENERATIONS,
     GenerationLog,
     Ledger,
     Participant,
@@ -299,6 +300,118 @@ def test_leave_retries_a_commit_a_peer_won(lock_file: str, files: OsFiles, root:
 
 
 @pytest.mark.requires_hard_links
+def test_leave_stops_retrying_after_stale_threshold(
+    lock_file: str, files: OsFiles, root: str, mocker: MockerFixture
+) -> None:
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    reader = _participant(files, lock_file, "read", stale_threshold=2, clock=clock)
+    reader.publish()
+    assert reader.advance()
+    lost = []
+
+    def lose_commit(_log: GenerationLog, successor: Snapshot) -> bool:
+        nonlocal now
+        lost.append(successor)
+        now += 1
+        return False
+
+    mocker.patch.object(GenerationLog, "commit", autospec=True, side_effect=lose_commit)
+    with pytest.raises(SoftFileLockProtocolError, match="could not withdraw holder") as caught:
+        reader.leave()
+
+    assert caught.value.lock_file == lock_file
+    assert len(lost) == 3
+    assert not Path(root, "holders", reader.token).exists()
+    assert reader.generation is None
+
+
+@pytest.mark.requires_hard_links
+@pytest.mark.parametrize(
+    ("read_stalls", "lost_attempts"),
+    [
+        pytest.param([], [2.5], id="first-commit-stalls"),
+        pytest.param([], [0.5, 2], id="later-commit-stalls"),
+        pytest.param([2.5], [0], id="first-read-stalls"),
+    ],
+)
+def test_leave_retries_after_a_stalled_attempt_loses(
+    lock_file: str,
+    files: OsFiles,
+    root: str,
+    mocker: MockerFixture,
+    read_stalls: list[float],
+    lost_attempts: list[float],
+) -> None:
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    reader = _participant(files, lock_file, "read", stale_threshold=2, clock=clock)
+    reader.publish()
+    assert reader.advance()
+    real_latest, real_commit = GenerationLog.latest, GenerationLog.commit
+    read_delays, commit_delays = iter(read_stalls), iter(lost_attempts)
+    attempts = []
+
+    def stall_then_read(log: GenerationLog) -> Snapshot:
+        nonlocal now
+        now += next(read_delays, 0)
+        return real_latest(log)
+
+    def stall_then_lose(log: GenerationLog, successor: Snapshot) -> bool:
+        nonlocal now
+        attempts.append(now)
+        if (stall := next(commit_delays, None)) is None:
+            return real_commit(log, successor)
+        now += stall
+        return False
+
+    mocker.patch.object(GenerationLog, "latest", autospec=True, side_effect=stall_then_read)
+    mocker.patch.object(GenerationLog, "commit", autospec=True, side_effect=stall_then_lose)
+    reader.leave()
+
+    assert (real_latest(GenerationLog(files, lock_file, root)).members, len(attempts)) == (
+        frozenset(),
+        len(lost_attempts) + 1,
+    )
+
+
+@pytest.mark.requires_hard_links
+def test_leave_succeeds_when_a_peer_evicts_the_holder_during_a_late_loss(
+    lock_file: str, files: OsFiles, root: str, mocker: MockerFixture
+) -> None:
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    reader = _participant(files, lock_file, "read", stale_threshold=2, clock=clock)
+    reader.publish()
+    assert reader.advance()
+    real_commit = GenerationLog.commit
+    attempts = []
+
+    def lose_then_get_evicted(log: GenerationLog, successor: Snapshot) -> bool:
+        nonlocal now
+        attempts.append(now)
+        if len(attempts) == 1:
+            now += 2.5
+        else:
+            assert real_commit(log, successor)
+        return False
+
+    mocker.patch.object(GenerationLog, "commit", autospec=True, side_effect=lose_then_get_evicted)
+    reader.leave()
+
+    assert (GenerationLog(files, lock_file, root).latest().members, attempts) == (frozenset(), [0.0, 2.5])
+
+
+@pytest.mark.requires_hard_links
 def test_waiting_contender_republishes_a_swept_record(lock_file: str, files: OsFiles, root: str) -> None:
     # A record removed out from under a contender (a sweeper that mistook it, an operator) comes back on its next poll,
     # so peers always have a record to watch by the time the contender is admitted.
@@ -408,6 +521,23 @@ def test_latest_probes_across_a_compaction_hole(lock_file: str, files: OsFiles, 
     Path(root, "gen", f"{3:020d}").unlink()
     behind = GenerationLog(files, lock_file, root)
     assert behind.latest().generation == 5
+
+
+def test_probe_stops_following_continuous_growth(
+    lock_file: str, files: OsFiles, root: str, mocker: MockerFixture
+) -> None:
+    log = GenerationLog(files, lock_file, root)
+    reads = []
+
+    def read_next(generation: int) -> Snapshot:
+        reads.append(generation)
+        return Snapshot(generation=generation, writer=None, readers=frozenset())
+
+    mocker.patch.object(log, "_read", autospec=True, side_effect=read_next)
+    latest = log._probe(Snapshot(generation=0, writer=None, readers=frozenset()))
+
+    assert latest.generation == 2 * _RETAINED_GENERATIONS
+    assert len(reads) == latest.generation
 
 
 def test_a_listing_naming_only_compacted_generations_fails_closed(

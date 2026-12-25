@@ -20,10 +20,12 @@ participant that outlives a removal of the log reads the new one instead of cont
 
 from __future__ import annotations
 
-__lazy_modules__ = ["contextlib", "filelock._error", "filelock._identity", "math", "pathlib", "secrets"]
+__lazy_modules__ = ["bisect", "contextlib", "filelock._identity", "hashlib", "math", "pathlib", "secrets"]
 
+import hashlib
 import os
 import secrets
+from bisect import bisect_right
 from contextlib import suppress
 from dataclasses import dataclass
 from math import isfinite
@@ -44,6 +46,11 @@ _GENERATION_DIGITS: Final[int] = 20
 _TOKEN_HEX_LENGTH: Final[int] = 32
 #: A snapshot line is ``reader=`` plus a token, so this bounds a hostile record without capping real reader counts.
 _MAX_RECORD_SIZE: Final[int] = 1 << 20
+_MAX_LISTED_NAMES: Final[int] = 1 << 16
+#: How many names one pass of housekeeping (a sweep, the pruning after a listing, a compaction) reads or removes; the
+#: rest wait for the next pass. The caller looks at its deadline only between polls, and whoever can write a directory
+#: decides how many names it holds.
+_HOUSEKEEPING_BATCH: Final[int] = 1 << 8
 #: Snapshots older than this many generations behind the latest are removed by whoever commits. The window is also how
 #: far ``latest`` probes past a gap before it trusts that nothing newer exists; ``gen/HEAD``, not the window, is what
 #: keeps a listing served further behind from passing an old generation off as the head.
@@ -100,7 +107,11 @@ class Files(Protocol):
         """Remove the file, tolerating one that is already gone."""
 
     def listdir(self, path: str) -> list[str]:
-        """The names in the directory, or an empty list when it does not exist."""
+        """
+        The names in the directory, or an empty list when it does not exist.
+
+        One extra name tells callers that the listing is incomplete.
+        """
 
     def prepare(self, root: str, *, force: bool = False) -> None:
         """
@@ -210,12 +221,14 @@ class Ledger:
     def __init__(self, clock: Callable[[], float]) -> None:
         self._clock = clock
         self._seen: dict[str, tuple[bytes | None, float]] = {}
+        self._after: dict[str, str] = {}
 
     def observe(self, key: str, value: bytes | None) -> float:
         """Record *value* for *key* and return how long it has been unchanged."""
         now = self._clock()
-        if (seen := self._seen.get(key)) is None or seen[0] != value:
-            self._seen[key] = (value, now)
+        digest = None if value is None else hashlib.sha256(value).digest()
+        if (seen := self._seen.get(key)) is None or seen[0] != digest:
+            self._seen[key] = (digest, now)
             return 0.0
         return now - seen[1]
 
@@ -226,13 +239,25 @@ class Ledger:
         """Drop every key not in *keys*: peers that left would otherwise stay in the ledger for the lock's lifetime."""
         self._seen = {key: seen for key, seen in self._seen.items() if key in keys}
 
+    def next_batch(self, kind: str, names: list[str]) -> list[str]:
+        # A new acquisition shares this ledger, so short holds advance through the directory too.
+        start = bisect_right(names, self._after.get(kind, ""))
+        if start == len(names):
+            start = 0
+        if batch := names[start : start + _HOUSEKEEPING_BATCH]:
+            self._after[kind] = batch[-1]
+        return batch
+
+    def retain_temporary(self, keys: set[str]) -> None:
+        self._seen = {key: seen for key, seen in self._seen.items() if not key.startswith("temporary:") or key in keys}
+
 
 class GenerationLog:
     """The ordered snapshots under ``gen/``, found by listing and probing, advanced by linking the next one."""
 
     def __init__(self, files: Files, lock_file: str, root: str) -> None:
         self._files = files
-        self._lock_file = lock_file
+        self.lock_file = lock_file
         self._directory = Path(root, _GENERATIONS_DIRECTORY)
         self._epoch_path = str(self._directory / _EPOCH_NAME)
         self._head_path = str(self._directory / _HEAD_NAME)
@@ -255,7 +280,7 @@ class GenerationLog:
         # When everything the first pass named is gone, peers compacted past it while this client looked, or the log was
         # replaced; one more pass settles whether this client cannot see the head at all.
         if (latest := self._find()) is None and (latest := self._find()) is None:
-            raise SoftFileLockProtocolError(self._lock_file, None, "generation log names no readable snapshot")
+            raise SoftFileLockProtocolError(self.lock_file, None, "generation log names no readable snapshot")
         self._latest = latest
         return latest
 
@@ -311,12 +336,16 @@ class GenerationLog:
         return epoch
 
     def _list(self) -> list[int]:
+        if len(names := self._files.listdir(str(self._directory))) > _MAX_LISTED_NAMES:
+            raise _GenerationListingOverflowError(
+                self.lock_file, None, f"generation log holds more than {_MAX_LISTED_NAMES} names"
+            )
         # isdigit() alone admits Unicode digits: superscripts int() rejects, fullwidth ones it parses to another number.
         listed = sorted(
-            int(name)
-            for name in self._files.listdir(str(self._directory))
-            if len(name) == _GENERATION_DIGITS and name.isascii() and name.isdigit()
+            int(name) for name in names if len(name) == _GENERATION_DIGITS and name.isascii() and name.isdigit()
         )
+        # Keep the oldest batch for pruning and the newest window for readers.
+        del listed[_HOUSEKEEPING_BATCH:-_RETAINED_GENERATIONS]
         for generation in listed[:-_RETAINED_GENERATIONS]:
             self._files.unlink(self._path(generation))
         return listed[-_RETAINED_GENERATIONS:]
@@ -324,8 +353,10 @@ class GenerationLog:
     def _probe(self, start: Snapshot, patience: int = _RETAINED_GENERATIONS) -> Snapshot:
         latest = start
         generation = start.generation
+        limit = generation + 2 * _RETAINED_GENERATIONS
         gap = 0
-        while gap < patience:
+        # A writer can keep adding records; the caller checks its deadline only after this probe returns.
+        while gap < patience and generation < limit:
             generation += 1
             if (snapshot := self._read(generation)) is None:
                 gap += 1
@@ -339,7 +370,7 @@ class GenerationLog:
             return None
         if (snapshot := parse_snapshot(data)) is None or snapshot.generation != generation:
             name = self._name(generation)
-            raise SoftFileLockProtocolError(self._lock_file, name, "malformed generation record")
+            raise SoftFileLockProtocolError(self.lock_file, name, "malformed generation record")
         return snapshot
 
     def commit(self, successor: Snapshot) -> bool:
@@ -403,6 +434,10 @@ class GenerationLog:
         oldest = expired
         while oldest > 1 and self._files.read(self._path(oldest - 1)) is not None:
             oldest -= 1
+            if expired - oldest >= _HOUSEKEEPING_BATCH:
+                # More records than committers leave behind. Removing only the newest of them would put the rest below
+                # a hole, so all are left to the listings, which remove them a batch at a time from the oldest up.
+                return
         for generation in range(oldest, expired + 1):
             self._files.unlink(self._path(generation))
 
@@ -412,6 +447,10 @@ class GenerationLog:
     @staticmethod
     def _name(generation: int) -> str:
         return f"{generation:0{_GENERATION_DIGITS}d}"
+
+
+class _GenerationListingOverflowError(SoftFileLockProtocolError):
+    pass
 
 
 class Participant:
@@ -477,7 +516,11 @@ class Participant:
         # A lost race is not a reason to wait: re-read and try again before handing the poll interval back to the
         # caller.
         for _ in range(4):
-            latest = self._log.latest()
+            try:
+                latest = self._log.latest()
+            except _GenerationListingOverflowError:
+                self._sweep(None)
+                raise
             self._keep_claim_fresh(latest)
             self._sweep(latest)
             stale = frozenset(token for token in latest.members - {self.token} if self._is_stale(token))
@@ -512,25 +555,36 @@ class Participant:
             with suppress(FileExistsError):
                 self._create_holder()
 
-    def _sweep(self, latest: Snapshot) -> None:
+    def _sweep(self, latest: Snapshot | None) -> None:
         # A participant that crashed before its first commit leaves a record no snapshot names, and a commit that
         # crashed between creating and unlinking its temporary file leaves that too. Neither blocks anyone, so they are
         # collected on the same unchanged-for-a-threshold rule as a member, and only every half threshold at most.
+        #
+        # Temporary commits can be collected even when an overfull generation directory prevents reading the head.
         if (now := self._clock()) < self._next_sweep:
             return
         self._next_sweep = now + self._stale_threshold / 2
-        watched = set(latest.members)
-        holders = Path(self._root, _HOLDERS_DIRECTORY)
-        for name in self._files.listdir(str(holders)):
-            if name != self.token and name not in latest.members and is_token(name):
-                watched.add(key := f"holder:{name}")
-                self._collect(key, str(holders / name))
+        watched = set() if latest is None else set(latest.members)
+        if latest is not None:
+            holders = Path(self._root, _HOLDERS_DIRECTORY)
+            unnamed = sorted(
+                name
+                for name in self._files.listdir(str(holders))
+                if name != self.token and name not in latest.members and is_token(name)
+            )
+            self._sweep_batch(holders, unnamed, "holder", watched)
         generations = Path(self._root, _GENERATIONS_DIRECTORY)
-        for name in self._files.listdir(str(generations)):
-            if name.startswith(_TEMPORARY_PREFIX):
-                watched.add(key := f"temporary:{name}")
-                self._collect(key, str(generations / name))
-        self._ledger.retain(watched)
+        temporary = sorted(name for name in self._files.listdir(str(generations)) if name.startswith(_TEMPORARY_PREFIX))
+        self._sweep_batch(generations, temporary, "temporary", watched)
+        if latest is not None:
+            self._ledger.retain(watched)
+        else:
+            self._ledger.retain_temporary(watched)
+
+    def _sweep_batch(self, directory: Path, names: list[str], kind: str, watched: set[str]) -> None:
+        watched.update(f"{kind}:{name}" for name in names)
+        for name in self._ledger.next_batch(kind, names):
+            self._collect(f"{kind}:{name}", str(directory / name))
 
     def _collect(self, key: str, path: str) -> None:
         if self._unchanged_for_its_lease(key, path):
@@ -580,7 +634,11 @@ class Participant:
         except OSError as error:
             return "transient", error
         try:
-            latest = self._log.latest()
+            try:
+                latest = self._log.latest()
+            except _GenerationListingOverflowError:
+                self._sweep(None)
+                return "ok", None
             self._sweep(latest)
         except (OSError, TreeReplacedError):
             return "ok", None
@@ -591,9 +649,15 @@ class Participant:
         # The record goes even when the log cannot be read: a contender that never entered then leaves nothing behind,
         # and a member still named ages out the same way with or without one.
         # A tree that was swapped out leaves no record this participant can reach, so there is nothing to commit out of.
+        # Peers may evict this record after its stale threshold, so retrying longer cannot preserve the hold.
+        give_up = self._clock() + self._stale_threshold
         with suppress(TreeReplacedError):
             try:
-                while self.token in (latest := self._log.latest()).members:
+                while True:
+                    # One stalled attempt says nothing about peers; only a loss that began late gives up.
+                    late = self._clock() >= give_up
+                    if self.token not in (latest := self._log.latest()).members:
+                        break
                     successor = Snapshot(
                         generation=latest.generation + 1,
                         writer=None if latest.writer == self.token else latest.writer,
@@ -601,6 +665,12 @@ class Participant:
                     )
                     if self._log.commit(successor):
                         break
+                    if late:
+                        # A peer evicted it, or our commit landed but reported a loss.
+                        if self.token not in self._log.latest().members:
+                            break
+                        msg = "could not withdraw holder from generation log before its stale threshold"
+                        raise SoftFileLockProtocolError(self._log.lock_file, None, msg)
             finally:
                 self._entered = False
                 self.generation = None
